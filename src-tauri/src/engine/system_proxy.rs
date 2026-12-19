@@ -191,6 +191,15 @@ impl SystemProxyManager {
         }
     }
 
+    pub fn is_active(&self) -> bool {
+        self.proxy_is_active
+    }
+
+    #[cfg(target_os = "windows")]
+    pub fn mark_active(&mut self, active: bool) {
+        self.proxy_is_active = active;
+    }
+
     /// Dynamically detect the active primary network service on macOS (e.g. "Wi-Fi", "Ethernet", "USB LAN").
     /// Matches the active default gateway interface (e.g. en0) against the macOS Network Service Order table.
     pub fn detect_primary_macos_service() -> Option<String> {
@@ -430,10 +439,8 @@ impl SystemProxyManager {
             }
 
             let mut adapters = Self::detect_active_windows_adapters();
-            if !adapters.iter().any(|a| a == "Ethernet") {
+            if adapters.is_empty() {
                 adapters.push("Ethernet".to_string());
-            }
-            if !adapters.iter().any(|a| a == "Wi-Fi") {
                 adapters.push("Wi-Fi".to_string());
             }
 
@@ -444,54 +451,75 @@ impl SystemProxyManager {
                 }
             }
 
-            println!("🌐 [Windows DNS] Configuring clean DNS on active adapters {:?} to {:?}", adapters, servers);
+            println!("🌐 [Windows DNS] Configuring clean DNS + DoH on active adapters {:?} to {:?}", adapters, servers);
 
             // Back up current DNS configuration before overwriting
             Self::backup_dns_config(&adapters);
 
+            let safe_adapters: Vec<String> = adapters
+                .iter()
+                .filter_map(|adapter| {
+                    let safe: String = adapter
+                        .chars()
+                        .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_' || *c == '.' || *c == '(' || *c == ')')
+                        .collect();
+                    if safe.is_empty() || safe.len() != adapter.len() {
+                        eprintln!("⚠️ Skipping adapter with suspicious name: {:?}", adapter);
+                        None
+                    } else {
+                        Some(safe)
+                    }
+                })
+                .collect();
+
             let s_joined = servers.iter().map(|s| format!("'{}'", s)).collect::<Vec<_>>().join(",");
+            let a_joined = safe_adapters.iter().map(|a| format!("'{}'", a)).collect::<Vec<_>>().join(",");
 
-            for adapter in &adapters {
-                // Security: Sanitize adapter name to prevent PowerShell injection
-                // Only allow alphanumeric, spaces, hyphens, underscores, dots, and parentheses
-                let safe_adapter: String = adapter.chars()
-                    .filter(|c| c.is_alphanumeric() || *c == ' ' || *c == '-' || *c == '_' || *c == '.' || *c == '(' || *c == ')')
-                    .collect();
-                if safe_adapter.is_empty() || safe_adapter.len() != adapter.len() {
-                    eprintln!("⚠️ Skipping adapter with suspicious name: {:?}", adapter);
-                    continue;
-                }
-
-                // 1. PowerShell Set-DnsClientServerAddress (InterfaceAlias and InterfaceIndex)
-                let ps_cmd = format!(
-                    "Set-DnsClientServerAddress -InterfaceAlias '{}' -ServerAddresses @({}) -ErrorAction SilentlyContinue",
-                    safe_adapter, s_joined
-                );
-                let _ = crate::engine::silent_command("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps_cmd])
-                    .status();
-
-                // 2. netsh IPv4 static primary & secondary DNS fallback (with validate=no for immediate application)
-                let _ = crate::engine::silent_command("netsh.exe")
-                    .args(["interface", "ipv4", "set", "dnsservers", &format!("name={}", safe_adapter), "source=static", &format!("address={}", servers[0]), "validate=no"])
-                    .status();
-
-                for (idx, server) in servers.iter().skip(1).enumerate() {
-                    let _ = crate::engine::silent_command("netsh.exe")
-                        .args(["interface", "ipv4", "add", "dnsservers", &format!("name={}", safe_adapter), &format!("address={}", server), &format!("index={}", idx + 2), "validate=no"])
-                        .status();
+            // Single consolidated PowerShell invocation: enables Windows 11 DoH AutoUpgrade
+            // for Cloudflare/Google DNS, applies static IPv4 DNS to all active physical adapters,
+            // and flushes the resolver cache without spawning 5-10 separate child processes.
+            let mut ps_parts: Vec<String> = Vec::new();
+            for server in servers {
+                if server == "1.1.1.1" || server == "1.0.0.1" || server == "8.8.8.8" || server == "8.8.4.4" {
+                    ps_parts.push(format!(
+                        "Set-DnsClientDohServerAddress -ServerAddress '{}' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue",
+                        server
+                    ));
                 }
             }
+            if !a_joined.is_empty() {
+                ps_parts.push(format!(
+                    "@({}) | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceAlias $_ -ServerAddresses @({}) -ErrorAction SilentlyContinue }}",
+                    a_joined, s_joined
+                ));
+            }
+            ps_parts.push("Clear-DnsClientCache -ErrorAction SilentlyContinue".to_string());
 
-            // 3. Flush DNS Cache
-            let _ = crate::engine::silent_command("ipconfig.exe")
-                .args(["/flushdns"])
-                .status();
-            let _ = crate::engine::silent_command("powershell.exe")
-                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "Clear-DnsClientCache -ErrorAction SilentlyContinue"])
-                .status();
+            let ps_ok = crate::engine::silent_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", &ps_parts.join("; ")])
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
 
-            println!("✨ [Windows DNS] Clean DNS configured and cache flushed successfully.");
+            // Fallback to netsh only if the PowerShell cmdlet path failed
+            if !ps_ok {
+                for safe_adapter in &safe_adapters {
+                    let _ = crate::engine::silent_command("netsh.exe")
+                        .args(["interface", "ipv4", "set", "dnsservers", &format!("name={}", safe_adapter), "source=static", &format!("address={}", servers[0]), "validate=no"])
+                        .status();
+
+                    for (idx, server) in servers.iter().skip(1).enumerate() {
+                        let _ = crate::engine::silent_command("netsh.exe")
+                            .args(["interface", "ipv4", "add", "dnsservers", &format!("name={}", safe_adapter), &format!("address={}", server), &format!("index={}", idx + 2), "validate=no"])
+                            .status();
+                    }
+                }
+                let _ = crate::engine::silent_command("ipconfig.exe")
+                    .args(["/flushdns"])
+                    .status();
+            }
+
+            println!("✨ [Windows DNS] Clean DNS + DoH configured and cache flushed successfully.");
         }
         Ok(())
     }
@@ -716,8 +744,8 @@ fn adapters_via_iphelper() -> Vec<String> {
     };
 
     const AF_UNSPEC: u32 = 0;
-    const IF_TYPE_SOFTWARE_LOOPBACK: u32 = 24;
-    const IF_TYPE_TUNNEL: u32 = 131;
+    const IF_TYPE_ETHERNET_CSMACD: u32 = 6;
+    const IF_TYPE_IEEE80211: u32 = 71;
     const IF_OPER_STATUS_UP: i32 = 1;
 
     let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
@@ -752,8 +780,7 @@ fn adapters_via_iphelper() -> Vec<String> {
             let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
             while !cur.is_null() {
                 let a = &*cur;
-                if a.IfType != IF_TYPE_SOFTWARE_LOOPBACK
-                    && a.IfType != IF_TYPE_TUNNEL
+                if (a.IfType == IF_TYPE_ETHERNET_CSMACD || a.IfType == IF_TYPE_IEEE80211)
                     && a.OperStatus == IF_OPER_STATUS_UP
                     && !a.FriendlyName.is_null()
                 {
@@ -763,10 +790,22 @@ fn adapters_via_iphelper() -> Vec<String> {
                     }
                     let name = String::from_utf16_lossy(std::slice::from_raw_parts(a.FriendlyName, len));
                     let low = name.to_lowercase();
+                    // Exclude Wi-Fi Direct (*), Bluetooth PAN, virtual/VM, and VPN adapters so
+                    // transient virtual interface flaps don't trigger unnecessary DNS cache flushes.
                     if !name.is_empty()
+                        && !name.contains('*')
                         && !low.starts_with("loopback")
                         && !low.starts_with("wg")
                         && !low.contains("wireguard")
+                        && !low.contains("bluetooth")
+                        && !low.contains("vethernet")
+                        && !low.contains("virtual")
+                        && !low.contains("vmware")
+                        && !low.contains("vbox")
+                        && !low.contains("tailscale")
+                        && !low.contains("zerotier")
+                        && !low.contains("hamachi")
+                        && !low.contains("radmin")
                     {
                         adapters.push(name);
                     }

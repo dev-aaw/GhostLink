@@ -16,7 +16,7 @@ impl StrategyManager {
 
     /// Bump whenever the bundled domain lists below change so existing installs
     /// actually pick up the new content instead of keeping a stale first-run copy.
-    pub const LISTS_VERSION: u32 = 3;
+    pub const LISTS_VERSION: u32 = 4;
 
     pub fn ensure_lists(&self) -> Result<()> {
         fs::create_dir_all(&self.lists_dir)?;
@@ -53,7 +53,7 @@ impl StrategyManager {
         // the "Checking for updates" / "Update Failed" loop. Never add them to list-exclude.txt.
         write_list(
             "list-discord.txt",
-            "discord.com\ndiscord.gg\ndiscordapp.com\ndiscordapp.net\ndiscord.media\ndiscordcdn.com\ngateway.discord.gg\ncdn.discordapp.com\nmedia.discordapp.net\nstatus.discord.com\nlatency.discord.media\ndiscordapp.io\ndiscord.co\nfingerprint.discord.com\nremote-auth-gateway.discord.gg\nupdates.discord.com\ndl2.discordapp.net\nstable.dl2.discordapp.net\nrouter.discordapp.net\n",
+            "discord.com\ndiscord.gg\ndiscordapp.com\ndiscordapp.net\ndiscord.media\ndiscordcdn.com\ngateway.discord.gg\ncdn.discordapp.com\nmedia.discordapp.net\nstatus.discord.com\ndiscordstatus.com\nlatency.discord.media\ndiscordapp.io\ndiscord.co\ndiscord.new\ndiscord.gift\ndiscord.gifts\ndiscord.dev\ndiscord.design\ndiscord.store\ndis.gd\ndiscordsays.com\ndiscord-activities.com\nfingerprint.discord.com\nremote-auth-gateway.discord.gg\nupdates.discord.com\ndl2.discordapp.net\nstable.dl2.discordapp.net\nrouter.discordapp.net\ndiscord-attachments-uploads-prd.storage.googleapis.com\n",
         )?;
 
         // 3. General Blocked Domains (WikiLeaks, Instagram, X/Twitter, etc.)
@@ -267,7 +267,7 @@ impl StrategyManager {
         // Flowseal official multi-rule builder
         let build_windows_flowseal_rules = |r4_google: Vec<String>, r5_discord: Vec<String>, r6_general: Vec<String>, r7_ipset: Vec<String>| -> Vec<String> {
             let mut args = wf_full.clone();
-            // Rule 1: UDP 443 QUIC (Google / YouTube) - force instant TCP fallback with 11 repeats
+            // Rule 1a: UDP 443 QUIC (Google / YouTube) - desync QUIC Initial for instant connect/fallback
             args.extend([
                 "--filter-udp=443".to_string(),
                 format!("--hostlist={}", l("list-google.txt")),
@@ -277,13 +277,37 @@ impl StrategyManager {
                 "--dpi-desync-cutoff=d4".to_string(),
                 "--new".to_string(),
             ]);
-            // Rule 2: UDP Discord Voice (STUN & WebRTC)
+            // Rule 1b: UDP 443 QUIC (Discord) - prevents 1.5-4s HTTP/3 QUIC blackhole stall before TCP fallback
+            args.extend([
+                "--filter-udp=443".to_string(),
+                format!("--hostlist={}", l("list-discord.txt")),
+                format!("--hostlist-exclude={}", l("list-exclude.txt")),
+                "--dpi-desync=fake".to_string(),
+                "--dpi-desync-repeats=6".to_string(),
+                format!("--dpi-desync-fake-quic={}", quic_g),
+                "--dpi-desync-cutoff=d4".to_string(),
+                "--new".to_string(),
+            ]);
+            // Rule 1c: UDP 443 QUIC (General blocked sites)
+            args.extend([
+                "--filter-udp=443".to_string(),
+                format!("--hostlist={}", l("list-general.txt")),
+                format!("--hostlist-exclude={}", l("list-discord.txt")),
+                format!("--hostlist-exclude={}", l("list-exclude.txt")),
+                "--dpi-desync=fake".to_string(),
+                "--dpi-desync-repeats=6".to_string(),
+                format!("--dpi-desync-fake-quic={}", quic_g),
+                "--dpi-desync-cutoff=d4".to_string(),
+                "--new".to_string(),
+            ]);
+            // Rule 2: UDP Discord Voice (STUN & WebRTC) - 6 repeats on initial 3 discovery packets
+            // speeds up RTC / ICE connection on strict ISP DPI without affecting voice stream overhead.
             args.extend([
                 "--filter-udp=19294-19344,50000-65535".to_string(),
                 "--filter-l7=discord,stun".to_string(),
                 "--dpi-desync=fake".to_string(),
                 format!("--dpi-desync-fake-stun={}", stun),
-                "--dpi-desync-repeats=2".to_string(),
+                "--dpi-desync-repeats=6".to_string(),
                 "--dpi-desync-cutoff=d3".to_string(),
                 "--new".to_string(),
             ]);
@@ -522,6 +546,43 @@ impl StrategyConfigManager {
         {
             "mac-alt9".to_string()
         }
+    }
+}
+
+#[cfg(all(test, target_os = "windows"))]
+mod windows_tests {
+    use super::*;
+
+    #[test]
+    fn windows_strategies_include_discord_quic_and_voice_repeats() {
+        let mgr = StrategyManager::new(Path::new(r"C:\ProgramData\GhostLink"));
+        let strategies = mgr.list_strategies(Path::new(r"C:\ProgramData\GhostLink\bin\win32"), 1080);
+        assert!(!strategies.is_empty());
+
+        for strat in &strategies {
+            let joined = strat.args.join(" ");
+            assert!(
+                joined.contains("--filter-udp=443") && joined.contains("list-discord.txt"),
+                "Strategy {} missing Discord UDP 443 QUIC rule",
+                strat.id
+            );
+            assert!(
+                joined.contains("--filter-l7=discord,stun --dpi-desync=fake") && joined.contains("--dpi-desync-repeats=6"),
+                "Strategy {} missing boosted Discord Voice UDP repeats=6",
+                strat.id
+            );
+        }
+    }
+
+    #[test]
+    fn windows_native_win32_queries_work_without_panicking() {
+        let adapters = crate::engine::SystemProxyManager::detect_active_windows_adapters();
+        for a in &adapters {
+            assert!(!a.contains('*'), "Virtual Wi-Fi Direct adapter should be excluded: {}", a);
+            assert!(!a.to_lowercase().contains("bluetooth"), "Bluetooth adapter should be excluded: {}", a);
+        }
+        let _autostart = crate::engine::AutoStartManager::is_enabled();
+        let _wg = crate::engine::WireGuardManager::status("wg0-pc");
     }
 }
 

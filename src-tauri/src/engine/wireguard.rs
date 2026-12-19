@@ -82,26 +82,15 @@ impl WireGuardManager {
                 }
             }
 
-            // Also check running Windows network adapters
-            let output = silent_command("netsh.exe")
-                .args(["interface", "show", "interface"])
-                .output();
-
-            if let Ok(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                for line in stdout.lines() {
-                    let parts: Vec<&str> = line.split_whitespace().collect();
-                    if let Some(last) = parts.last() {
-                        let iface_name = *last;
-                        if (iface_name.starts_with("wg") || iface_name.contains("WireGuard")) && !tunnels.iter().any(|t| t.name == iface_name) {
-                            let state = Self::status(iface_name);
-                            tunnels.push(WireGuardTunnelInfo {
-                                name: iface_name.to_string(),
-                                service_id: "".to_string(),
-                                state,
-                            });
-                        }
-                    }
+            // Also check running Windows WireGuard network adapters via IP Helper API (zero child process spawn)
+            for iface_name in windows_wireguard_adapters() {
+                if !tunnels.iter().any(|t| t.name.eq_ignore_ascii_case(&iface_name)) {
+                    let state = Self::status(&iface_name);
+                    tunnels.push(WireGuardTunnelInfo {
+                        name: iface_name,
+                        service_id: "".to_string(),
+                        state,
+                    });
                 }
             }
 
@@ -146,37 +135,14 @@ impl WireGuardManager {
         }
         #[cfg(target_os = "windows")]
         {
-            // Primary check: netsh interface status (instant, zero admin privileges required)
-            let output = silent_command("netsh.exe")
-                .args(["interface", "show", "interface", tunnel_name])
-                .output();
-
-            if let Ok(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("Connected") || stdout.contains("Bağlandı") {
-                    return WireGuardState::Connected;
-                } else if stdout.contains("Connecting") || stdout.contains("Bağlanıyor") {
-                    return WireGuardState::Connecting;
-                } else if stdout.contains("Disconnected") || stdout.contains("Bağlantı kesildi") {
-                    return WireGuardState::Disconnected;
-                }
+            // Native Win32 checks (zero child process spawn — avoids netsh.exe / sc.exe
+            // polling churn and eliminates 0xc0000142 popups during Windows logoff/shutdown).
+            if let Some(svc_state) = query_windows_wg_service_state(tunnel_name) {
+                return svc_state;
             }
 
-            // Secondary check: Windows Service status
-            let svc_name = format!("WireGuardTunnel${}", tunnel_name);
-            let output = silent_command("sc.exe")
-                .args(["query", &svc_name])
-                .output();
-
-            if let Ok(out) = output {
-                let stdout = String::from_utf8_lossy(&out.stdout);
-                if stdout.contains("RUNNING") {
-                    return WireGuardState::Connected;
-                } else if stdout.contains("START_PENDING") {
-                    return WireGuardState::Connecting;
-                } else if stdout.contains("STOP_PENDING") {
-                    return WireGuardState::Disconnecting;
-                }
+            if windows_adapter_is_up(tunnel_name) {
+                return WireGuardState::Connected;
             }
 
             WireGuardState::Disconnected
@@ -363,4 +329,119 @@ impl WireGuardManager {
     pub fn toggle(tunnel_name: &str) -> Result<WireGuardState> {
         Self::toggle_exclusive(tunnel_name)
     }
+}
+
+/// Query `WireGuardTunnel$<tunnel_name>` service state via Win32 SCM (no admin required,
+/// zero child process spawning). Returns `None` if the service is absent or cannot be queried.
+#[cfg(target_os = "windows")]
+fn query_windows_wg_service_state(tunnel_name: &str) -> Option<WireGuardState> {
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatus,
+        SC_MANAGER_CONNECT, SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING,
+        SERVICE_STATUS, SERVICE_STOP_PENDING,
+    };
+
+    let svc_name: Vec<u16> = format!("WireGuardTunnel${}\0", tunnel_name)
+        .encode_utf16()
+        .collect();
+
+    unsafe {
+        let scm = OpenSCManagerW(std::ptr::null(), std::ptr::null(), SC_MANAGER_CONNECT);
+        if scm.is_null() {
+            return None;
+        }
+        let svc = OpenServiceW(scm, svc_name.as_ptr(), SERVICE_QUERY_STATUS);
+        if svc.is_null() {
+            CloseServiceHandle(scm);
+            return None;
+        }
+        let mut status: SERVICE_STATUS = std::mem::zeroed();
+        let ok = QueryServiceStatus(svc, &mut status);
+        CloseServiceHandle(svc);
+        CloseServiceHandle(scm);
+        if ok == 0 {
+            return None;
+        }
+        match status.dwCurrentState {
+            SERVICE_RUNNING => Some(WireGuardState::Connected),
+            SERVICE_START_PENDING => Some(WireGuardState::Connecting),
+            SERVICE_STOP_PENDING => Some(WireGuardState::Disconnecting),
+            _ => Some(WireGuardState::Disconnected),
+        }
+    }
+}
+
+/// Enumerate WireGuard adapter friendly names (or check whether a specific adapter is Up)
+/// using the Windows IP Helper API with zero child process spawning.
+#[cfg(target_os = "windows")]
+fn windows_enum_adapters<F: FnMut(&str, bool)>(mut cb: F) {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    use windows_sys::Win32::NetworkManagement::IpHelper::{
+        GetAdaptersAddresses, GAA_FLAG_SKIP_ANYCAST, GAA_FLAG_SKIP_DNS_SERVER,
+        GAA_FLAG_SKIP_MULTICAST, IP_ADAPTER_ADDRESSES_LH,
+    };
+
+    const AF_UNSPEC: u32 = 0;
+    const IF_OPER_STATUS_UP: i32 = 1;
+    let flags = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let mut size: u32 = 16 * 1024;
+    let mut buf: Vec<u64> = Vec::new();
+    let u64s_for = |bytes: u32| ((bytes as usize) + 7) / 8;
+
+    unsafe {
+        for _ in 0..4 {
+            buf.clear();
+            buf.resize(u64s_for(size), 0);
+            let ret = GetAdaptersAddresses(
+                AF_UNSPEC,
+                flags,
+                std::ptr::null_mut(),
+                buf.as_mut_ptr() as *mut IP_ADAPTER_ADDRESSES_LH,
+                &mut size,
+            );
+            if ret == ERROR_BUFFER_OVERFLOW {
+                continue;
+            }
+            if ret != ERROR_SUCCESS {
+                return;
+            }
+            let mut cur = buf.as_ptr() as *const IP_ADAPTER_ADDRESSES_LH;
+            while !cur.is_null() {
+                let a = &*cur;
+                if !a.FriendlyName.is_null() {
+                    let mut len = 0usize;
+                    while *a.FriendlyName.add(len) != 0 {
+                        len += 1;
+                    }
+                    let name = String::from_utf16_lossy(std::slice::from_raw_parts(a.FriendlyName, len));
+                    cb(&name, a.OperStatus == IF_OPER_STATUS_UP);
+                }
+                cur = a.Next;
+            }
+            return;
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn windows_adapter_is_up(tunnel_name: &str) -> bool {
+    let mut is_up = false;
+    windows_enum_adapters(|name, up| {
+        if up && name.eq_ignore_ascii_case(tunnel_name) {
+            is_up = true;
+        }
+    });
+    is_up
+}
+
+#[cfg(target_os = "windows")]
+fn windows_wireguard_adapters() -> Vec<String> {
+    let mut found = Vec::new();
+    windows_enum_adapters(|name, _up| {
+        let low = name.to_lowercase();
+        if (low.starts_with("wg") || low.contains("wireguard")) && !found.iter().any(|x: &String| x.eq_ignore_ascii_case(name)) {
+            found.push(name.to_string());
+        }
+    });
+    found
 }

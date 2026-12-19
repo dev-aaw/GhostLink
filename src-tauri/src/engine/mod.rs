@@ -278,6 +278,22 @@ impl UnblockEngine {
                     return Err(anyhow!(msg));
                 }
             }
+
+            // Ensure clean DNS (Cloudflare + Windows 11 DoH AutoUpgrade) is active on
+            // Windows whenever the engine starts (including after stop/restart or Auto-Tune).
+            if self.config.apply_system_proxy && !self.proxy_mgr.is_active() {
+                let dns_res = tokio::task::spawn_blocking(|| {
+                    SystemProxyManager::configure_windows_dns(&[
+                        "1.1.1.1".to_string(),
+                        "1.0.0.1".to_string(),
+                    ])
+                })
+                .await;
+                if matches!(dns_res, Ok(Ok(()))) {
+                    self.proxy_mgr.mark_active(true);
+                }
+            }
+
             println!("✅ WinDivert kernel packet filter active & transparently desyncing L3/L4 TCP & UDP traffic.");
         }
 

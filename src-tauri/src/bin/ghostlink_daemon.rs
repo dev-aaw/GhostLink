@@ -215,23 +215,28 @@ async fn main() -> Result<()> {
 
     #[cfg(windows)]
     {
-        // 1. Register Windows Console Control Handler for graceful shutdown/logoff/close
+        // 1. Register Windows Console Control Handler for graceful shutdown/close.
+        //    - CTRL_LOGOFF_EVENT (5) MUST be ignored: the daemon runs 24/7 as SYSTEM
+        //      and must not tear down winws or reset DNS when a user logs off / fast-startups.
+        //    - CTRL_SHUTDOWN_EVENT (6) must be fast and must NOT spawn powershell.exe
+        //      (spawning child processes during OS teardown triggers 0xc0000142 popups
+        //      and leaves DNS reset to ISP DHCP on the next boot). ProcessHandle's
+        //      Job Object (JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE) already terminates
+        //      winws.exe atomically when the daemon exits.
         unsafe {
-            use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
+            use windows_sys::Win32::System::Console::{
+                SetConsoleCtrlHandler, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT,
+            };
             unsafe extern "system" fn ctrl_handler(ctrl_type: u32) -> windows_sys::Win32::Foundation::BOOL {
-                let _ = ctrl_type;
-                // Kill winws process
+                if ctrl_type == CTRL_LOGOFF_EVENT {
+                    return 1;
+                }
+                if ctrl_type == CTRL_SHUTDOWN_EVENT {
+                    return 1;
+                }
+                // Interactive Ctrl+C / Ctrl+Break / Console close: stop winws quickly.
                 let _ = ghostlink_engine::silent_command("taskkill.exe")
                     .args(["/F", "/IM", "winws.exe"])
-                    .status();
-                // Reset DNS to DHCP on all adapters
-                let _ = ghostlink_engine::silent_command("powershell.exe")
-                    .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                        "Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses -ErrorAction SilentlyContinue }"])
-                    .status();
-                // Flush DNS cache
-                let _ = ghostlink_engine::silent_command("ipconfig.exe")
-                    .args(["/flushdns"])
                     .status();
                 1
             }
@@ -386,16 +391,26 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                // Network Transition Check - only run periodically (every 30s / 6 iterations) to prevent process spawning
+                // Network Transition Check - only run periodically (every 30s / 6 iterations)
+                // and only while the engine is actively running, off the tokio worker thread.
                 if iteration % 6 == 0 {
                     let current_adapters = ghostlink_engine::SystemProxyManager::detect_active_windows_adapters();
-                    if !last_adapters.is_empty() && last_adapters != current_adapters {
-                        ghostlink_engine::log_info!("Network interface change detected: {:?} -> {:?}. Reapplying clean DNS...", last_adapters, current_adapters);
-                        let _ = ghostlink_engine::silent_command("ipconfig.exe").args(["/flushdns"]).status();
-                        let _ = ghostlink_engine::silent_command("powershell.exe")
-                            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command",
-                                "Get-NetAdapter | Where-Object {$_.Status -eq 'Up'} | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses @('1.1.1.1','1.0.0.1') -ErrorAction SilentlyContinue }"])
-                            .status();
+                    if !last_adapters.is_empty() && !current_adapters.is_empty() && last_adapters != current_adapters {
+                        let engine_running = state_for_watchdog.lock().await.engine.is_running();
+                        if engine_running {
+                            ghostlink_engine::log_info!(
+                                "Network interface change detected: {:?} -> {:?}. Reapplying clean DNS + DoH...",
+                                last_adapters,
+                                current_adapters
+                            );
+                            let _ = tokio::task::spawn_blocking(|| {
+                                let _ = ghostlink_engine::SystemProxyManager::configure_windows_dns(&[
+                                    "1.1.1.1".to_string(),
+                                    "1.0.0.1".to_string(),
+                                ]);
+                            })
+                            .await;
+                        }
                     }
                     last_adapters = current_adapters;
                 }
@@ -1168,13 +1183,14 @@ const HOSTS_BLOCK_END: &str = "# <<< GhostLink managed hosts <<<";
 fn ensure_clean_hosts() {
     let hosts_path = r"C:\Windows\System32\drivers\etc\hosts";
 
-    // Discord's Cloudflare anycast address for the control plane (gateway / API / auth).
-    // These apexes are DNS-poisoned by TR ISPs; CDN / media / updater hosts are intentionally absent.
+    // Discord's Cloudflare anycast addresses for the control plane (gateway / API / auth).
+    // These apexes are DNS-poisoned by TR ISPs; CDN / media / updater / latency hosts are
+    // intentionally absent so they resolve dynamically via DoH without Cloudflare 520 mismatches.
     let managed: [&str; 4] = [
         "162.159.138.232 discord.com",
-        "162.159.138.232 discord.gg",
-        "162.159.138.232 discordapp.com",
-        "162.159.138.232 gateway.discord.gg",
+        "162.159.135.234 discord.gg",
+        "162.159.135.233 discordapp.com",
+        "162.159.135.234 gateway.discord.gg",
     ];
 
     // If we cannot read the current hosts file, do NOT write one — that would
@@ -1187,9 +1203,12 @@ fn ensure_clean_hosts() {
         }
     };
 
-    // Split out any previous GhostLink block, keeping everything else verbatim.
+    // Split out any previous GhostLink block (plus legacy pre-marker "# GhostLink Clean Hosts Mappings"
+    // lines that pinned latency.discord.media / cdn.discordapp.com to 162.159.138.232), keeping
+    // all user-owned entries verbatim.
     let mut kept: Vec<&str> = Vec::new();
     let mut inside = false;
+    let mut inside_legacy = false;
     let mut had_block = false;
     for line in content.lines() {
         let t = line.trim();
@@ -1201,6 +1220,19 @@ fn ensure_clean_hosts() {
         if t == HOSTS_BLOCK_END {
             inside = false;
             continue;
+        }
+        if t == "# GhostLink Clean Hosts Mappings" {
+            inside_legacy = true;
+            had_block = true;
+            continue;
+        }
+        if inside_legacy {
+            let is_legacy_entry = (t.starts_with("162.159.") || t.starts_with("34.126.226.51") || t.starts_with("51.159.197.136"))
+                && (t.contains("discord") || t.contains("wikileaks"));
+            if is_legacy_entry {
+                continue;
+            }
+            inside_legacy = false;
         }
         if !inside {
             kept.push(line);

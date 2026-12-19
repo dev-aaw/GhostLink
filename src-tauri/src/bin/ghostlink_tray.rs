@@ -47,6 +47,7 @@ mod windows_tray {
     static GLOBAL_HANDLE: Mutex<Option<tokio::runtime::Handle>> = Mutex::new(None);
     static GLOBAL_CLIENT: Mutex<Option<Arc<DaemonClient>>> = Mutex::new(None);
     static IS_RUNNING: AtomicBool = AtomicBool::new(true);
+    static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
     static MENU_OPEN: AtomicBool = AtomicBool::new(false);
 
     fn detect_primary_wg_tunnel() -> String {
@@ -213,6 +214,9 @@ mod windows_tray {
                 if !IS_RUNNING.load(Ordering::SeqCst) {
                     break;
                 }
+                if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    continue;
+                }
                 tick += 1;
 
                 // Every tick (2s): daemon status over IPC — no child process.
@@ -233,9 +237,9 @@ mod windows_tray {
                     st.is_gl_running = false;
                 }
 
-                // Every ~10s only: WireGuard + autostart state. These shell out to
-                // netsh / sc / reg, so polling them every 2s was needless background churn.
-                if tick % 5 == 1 {
+                // Every ~10s only: WireGuard + autostart state (native Win32 APIs,
+                // zero child process spawn).
+                if tick % 5 == 1 && !SHUTTING_DOWN.load(Ordering::SeqCst) {
                     let wg_name = {
                         let st = state_poller.lock().unwrap();
                         st.wireguard_tunnel_name.clone()
@@ -324,6 +328,10 @@ mod windows_tray {
             Shell_NotifyIconW(NIM_DELETE, &nid);
             DestroyIcon(ghost_icon);
         }
+
+        // Bounded Tokio shutdown so the tray exits promptly on logoff/shutdown.
+        IS_RUNNING.store(false, Ordering::SeqCst);
+        rt.shutdown_timeout(std::time::Duration::from_millis(400));
 
         Ok(())
     }
@@ -487,8 +495,31 @@ mod windows_tray {
                 0
             }
             WM_TIMER => {
-                if wparam == TIMER_ID && !MENU_OPEN.load(Ordering::SeqCst) {
+                if wparam == TIMER_ID
+                    && !MENU_OPEN.load(Ordering::SeqCst)
+                    && !SHUTTING_DOWN.load(Ordering::SeqCst)
+                {
                     update_tray_tooltip(hwnd);
+                }
+                0
+            }
+            WM_QUERYENDSESSION => {
+                // Immediately pause background polling and allow Windows logoff/shutdown
+                // without delaying or spawning any child processes during teardown.
+                SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                KillTimer(hwnd, TIMER_ID);
+                1
+            }
+            WM_ENDSESSION => {
+                if wparam != 0 {
+                    SHUTTING_DOWN.store(true, Ordering::SeqCst);
+                    IS_RUNNING.store(false, Ordering::SeqCst);
+                    KillTimer(hwnd, TIMER_ID);
+                    DestroyWindow(hwnd);
+                } else {
+                    // User cancelled shutdown — resume normal operation.
+                    SHUTTING_DOWN.store(false, Ordering::SeqCst);
+                    SetTimer(hwnd, TIMER_ID, 2000, None);
                 }
                 0
             }

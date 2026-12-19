@@ -21,13 +21,34 @@ impl AutoStartManager {
         }
         #[cfg(target_os = "windows")]
         {
-            let output = silent_command("reg.exe")
-                .args(["query", r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run", "/v", "GhostLink"])
-                .output();
-            if let Ok(out) = output {
-                return out.status.success();
+            use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+            use windows_sys::Win32::System::Registry::{
+                RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+            };
+
+            let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+                .encode_utf16()
+                .collect();
+            let value_name: Vec<u16> = "GhostLink\0".encode_utf16().collect();
+
+            unsafe {
+                let mut hkey: HKEY = std::ptr::null_mut();
+                if RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) != ERROR_SUCCESS {
+                    return false;
+                }
+                let mut data_type: u32 = 0;
+                let mut data_len: u32 = 0;
+                let res = RegQueryValueExW(
+                    hkey,
+                    value_name.as_ptr(),
+                    std::ptr::null_mut(),
+                    &mut data_type,
+                    std::ptr::null_mut(),
+                    &mut data_len,
+                );
+                RegCloseKey(hkey);
+                res == ERROR_SUCCESS && data_len > 0
             }
-            false
         }
         #[cfg(not(any(target_os = "macos", target_os = "windows")))]
         {
