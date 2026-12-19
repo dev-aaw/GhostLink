@@ -38,12 +38,14 @@ if not exist "C:\ProgramData\GhostLink\lists" mkdir "C:\ProgramData\GhostLink\li
 if not exist "C:\ProgramData\GhostLink\logs" mkdir "C:\ProgramData\GhostLink\logs"
 if not exist "C:\ProgramData\GhostLink\state" mkdir "C:\ProgramData\GhostLink\state"
 echo [*] Dizin guvenlik izinleri ayarlaniyor (ACL kilitleme)...
+:: Universal Windows SIDs work on every Windows display language (TR/EN/DE/etc.):
+:: *S-1-5-18 = SYSTEM, *S-1-5-32-544 = Administrators, *S-1-5-32-545 = Users
 :: Root: bin + lists are read/execute only for standard users (tamper protection).
-icacls "C:\ProgramData\GhostLink" /inheritance:r /grant:r "SYSTEM":(OI)(CI)F /grant:r "Administrators":(OI)(CI)F /grant:r "Users":(OI)(CI)RX >nul 2>&1
+icacls "C:\ProgramData\GhostLink" /inheritance:r /grant:r "*S-1-5-18":(OI)(CI)F /grant:r "*S-1-5-32-544":(OI)(CI)F /grant:r "*S-1-5-32-545":(OI)(CI)RX >nul 2>&1
 :: logs + state must be writable by the user-context tray/CLI, otherwise they hit
 :: UnauthorizedAccessException on every strategy switch and lose all file logging.
-icacls "C:\ProgramData\GhostLink\logs" /grant:r "Users":(OI)(CI)M >nul 2>&1
-icacls "C:\ProgramData\GhostLink\state" /grant:r "Users":(OI)(CI)M >nul 2>&1
+icacls "C:\ProgramData\GhostLink\logs" /grant:r "*S-1-5-32-545":(OI)(CI)M >nul 2>&1
+icacls "C:\ProgramData\GhostLink\state" /grant:r "*S-1-5-32-545":(OI)(CI)M >nul 2>&1
 
 set "BIN_SRC="
 if exist "%~dp0bin\ghostlink_daemon.exe" (
@@ -82,15 +84,18 @@ echo [*] hosts dosyasi yonetimi ghostlink_daemon'a birakildi (marker blogu, her 
 echo     Eski surumlerden kalan hatali/statik GhostLink hosts satirlari temizleniyor...
 powershell -NoProfile -ExecutionPolicy Bypass -Command "$h = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'; if (Test-Path $h) { $c = Get-Content $h; $out = New-Object System.Collections.Generic.List[string]; $skip = $false; foreach ($ln in $c) { $t = $ln.Trim(); if ($t -eq '# >>> GhostLink managed hosts (do not edit inside this block) >>>') { $skip = $true; continue }; if ($t -eq '# <<< GhostLink managed hosts <<<') { $skip = $false; continue }; if ($t -eq '# GhostLink Clean Hosts Mappings') { continue }; if (-not $skip) { if ($t -match '^(162\.159\.|34\.126\.226\.51|51\.159\.197\.136)\s' -and $t -match 'discord|wikileaks') { continue }; $out.Add($ln) } }; Set-Content -Path $h -Value $out -Encoding ascii }" >nul 2>&1
 
-echo [*] Windows 11 Guvenli Sifreli DNS (Cloudflare DoH) yapilandiriliyor...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Set-DnsClientDohServerAddress -ServerAddress '1.1.1.1' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '1.0.0.1' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1111' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1001' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { if (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceAlias $_.InterfaceAlias -ErrorAction SilentlyContinue) { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('1.1.1.1', '1.0.0.1', '2606:4700:4700::1111', '2606:4700:4700::1001') -ErrorAction SilentlyContinue } else { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('1.1.1.1', '1.0.0.1') -ErrorAction SilentlyContinue } }" >nul 2>&1
+echo [*] Guvenli DNS (Cloudflare + Windows 11 DoH) yapilandiriliyor...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "if (Get-Command Set-DnsClientDohServerAddress -ErrorAction SilentlyContinue) { Set-DnsClientDohServerAddress -ServerAddress '1.1.1.1' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '1.0.0.1' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1111' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue; Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1001' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue }; Get-NetAdapter -Physical | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { if (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceAlias $_.InterfaceAlias -ErrorAction SilentlyContinue) { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('1.1.1.1', '1.0.0.1', '2606:4700:4700::1111', '2606:4700:4700::1001') -ErrorAction SilentlyContinue } else { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ServerAddresses ('1.1.1.1', '1.0.0.1') -ErrorAction SilentlyContinue } }" >nul 2>&1
 ipconfig /flushdns >nul 2>&1
 
-echo [*] Varsayilan strateji [win-general] seciliyor...
-echo win-general> "C:\ProgramData\GhostLink\selected_strategy.txt"
-echo win-general> "C:\ProgramData\GhostLink\state\selected_strategy.txt"
+echo [*] Strateji yapilandirmasi kontrol ediliyor...
 if not exist "%USERPROFILE%\.ghostlink" mkdir "%USERPROFILE%\.ghostlink"
-echo win-general> "%USERPROFILE%\.ghostlink\selected_strategy.txt"
+if not exist "C:\ProgramData\GhostLink\state\selected_strategy.txt" (
+    if not exist "%USERPROFILE%\.ghostlink\selected_strategy.txt" (
+        echo win-general> "C:\ProgramData\GhostLink\state\selected_strategy.txt"
+        echo win-general> "%USERPROFILE%\.ghostlink\selected_strategy.txt"
+    )
+)
 
 echo [*] GhostLink Servisi baslatiliyor...
 schtasks /Run /TN GhostLinkService

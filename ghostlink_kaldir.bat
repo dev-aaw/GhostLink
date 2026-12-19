@@ -15,11 +15,18 @@ if %errorLevel% neq 0 (
     exit /b
 )
 
-echo [*] GhostLink islemleri durduruluyor...
+echo [*] GhostLink islemleri ve WinDivert surucusu durduruluyor...
 schtasks /End /TN GhostLinkService >nul 2>&1
 taskkill /F /IM ghostlink_tray.exe >nul 2>&1
 taskkill /F /IM ghostlink_daemon.exe >nul 2>&1
 taskkill /F /IM winws.exe >nul 2>&1
+net stop "WinDivert" >nul 2>&1
+net stop "WinDivert14" >nul 2>&1
+net stop "windivert" >nul 2>&1
+sc delete "WinDivert" >nul 2>&1
+sc delete "WinDivert14" >nul 2>&1
+sc delete "windivert" >nul 2>&1
+timeout /t 1 /nobreak >nul
 
 echo [*] Zamanlanmis gorev siliniyor...
 schtasks /Delete /TN GhostLinkService /F >nul 2>&1
@@ -27,10 +34,12 @@ schtasks /Delete /TN GhostLinkService /F >nul 2>&1
 echo [*] Baslangic kaydi siliniyor...
 reg delete "HKCU\Software\Microsoft\Windows\CurrentVersion\Run" /v "GhostLink" /f >nul 2>&1
 
-echo [*] DNS ayarlari varsayilana donduruluyor...
-powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-DnsClientServerAddress -AddressFamily IPv4 | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses -ErrorAction SilentlyContinue }" >nul 2>&1
+echo [*] DNS ayarlari (IPv4 + IPv6) varsayilana donduruluyor...
+powershell -NoProfile -ExecutionPolicy Bypass -Command "Get-DnsClientServerAddress | ForEach-Object { Set-DnsClientServerAddress -InterfaceAlias $_.InterfaceAlias -ResetServerAddresses -ErrorAction SilentlyContinue }" >nul 2>&1
 netsh interface ipv4 set dnsservers name="Ethernet" source=dhcp >nul 2>&1
 netsh interface ipv4 set dnsservers name="Wi-Fi" source=dhcp >nul 2>&1
+netsh interface ipv6 set dnsservers name="Ethernet" source=dhcp >nul 2>&1
+netsh interface ipv6 set dnsservers name="Wi-Fi" source=dhcp >nul 2>&1
 
 echo [*] DNS onbellegi temizleniyor...
 ipconfig /flushdns >nul 2>&1

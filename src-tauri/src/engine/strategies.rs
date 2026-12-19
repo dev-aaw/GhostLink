@@ -389,21 +389,20 @@ impl StrategyManager {
             vec![
                 "--dpi-desync=fake,multisplit".into(),
                 "--dpi-desync-split-pos=1,sniext+1".into(),
-                "--dpi-desync-split-seqovl=1".into(),
                 "--dpi-desync-fooling=datanoack,md5sig".into(),
                 "--dpi-desync-repeats=6".into(),
                 format!("--dpi-desync-fake-tls={}", tls_g),
-                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+                "--dpi-desync-fake-tls-mod=rnd,sni=www.google.com".into(),
             ]
         };
         let superonline_ttl_rule = || -> Vec<String> {
             vec![
-                "--dpi-desync=fake,fakedsplit".into(),
+                "--dpi-desync=fake,multisplit".into(),
                 "--dpi-desync-split-pos=1,midsld".into(),
-                "--dpi-desync-autottl=2".into(),
+                "--dpi-desync-autottl=2:3-20".into(),
                 "--dpi-desync-repeats=6".into(),
                 format!("--dpi-desync-fake-tls={}", tls_g),
-                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+                "--dpi-desync-fake-tls-mod=rnd,sni=www.google.com".into(),
             ]
         };
         let turktelekom_rule = || -> Vec<String> {
@@ -413,7 +412,7 @@ impl StrategyManager {
                 "--dpi-desync-fooling=badseq,md5sig".into(),
                 "--dpi-desync-repeats=4".into(),
                 format!("--dpi-desync-fake-tls={}", tls_g),
-                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+                "--dpi-desync-fake-tls-mod=rnd,sni=www.google.com".into(),
             ]
         };
         let kablonet_vodafone_rule = || -> Vec<String> {
@@ -424,7 +423,7 @@ impl StrategyManager {
                 "--dpi-desync-badseq-increment=2".into(),
                 "--dpi-desync-repeats=4".into(),
                 format!("--dpi-desync-fake-tls={}", tls_g),
-                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+                "--dpi-desync-fake-tls-mod=rnd,sni=www.google.com".into(),
             ]
         };
 
@@ -455,8 +454,8 @@ impl StrategyManager {
             },
             Strategy {
                 id: "win-superonline-ttl".to_string(),
-                name: "Windows Superonline / Strict ISP (AutoTTL + FakedSplit)".to_string(),
-                description: "Uses dynamic hop-aware AutoTTL=2 so fake packets expire right after the ISP DPI box before reaching Discord/YouTube servers (zero retransmit lag).".to_string(),
+                name: "Windows Superonline / Strict ISP (AutoTTL + Multi-Split)".to_string(),
+                description: "Uses dynamic hop-aware AutoTTL (2:3-20) so fake packets expire right after the ISP DPI box before reaching Discord/YouTube servers (zero retransmit lag).".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
                     superonline_ttl_rule(),
@@ -540,11 +539,11 @@ impl StrategyManager {
             Strategy {
                 id: "win-simple-fake".to_string(),
                 name: "Windows Simple Fake (AutoTTL Fast Injection)".to_string(),
-                description: "Lightweight fake TLS ClientHello injection with dynamic AutoTTL=2 fooling.".to_string(),
+                description: "Lightweight fake TLS ClientHello injection with dynamic AutoTTL (2:3-20) fooling.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
-                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
+                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2:3-20".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
+                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2:3-20".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
                     general_hostfakesplit(),
                     ipset_multisplit(),
                 ),
@@ -677,6 +676,11 @@ mod windows_tests {
                 "Strategy {} still references legacy ozon.ru modifier",
                 strat.id
             );
+            assert!(
+                !joined.contains("fake,fakedsplit"),
+                "Strategy {} uses invalid winws desync combo fake,fakedsplit",
+                strat.id
+            );
         }
     }
 
@@ -690,6 +694,35 @@ mod windows_tests {
         let _autostart = crate::engine::AutoStartManager::is_enabled();
         let _wg = crate::engine::WireGuardManager::status("wg0-pc");
         let _wd = crate::engine::process::windivert_is_resident();
+    }
+
+    #[test]
+    fn windows_ensure_lists_writes_v4_discord_and_exclude_lists() {
+        let tmp = std::env::temp_dir().join(format!("ghostlink_list_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mgr = StrategyManager::new(&tmp);
+        mgr.ensure_lists().expect("ensure_lists should succeed");
+
+        let ver = std::fs::read_to_string(tmp.join("lists").join(".version")).unwrap();
+        assert_eq!(ver.trim(), StrategyManager::LISTS_VERSION.to_string());
+
+        let discord = std::fs::read_to_string(tmp.join("lists").join("list-discord.txt")).unwrap();
+        for domain in [
+            "discord.com",
+            "gateway.discord.gg",
+            "updates.discord.com",
+            "dl2.discordapp.net",
+            "discord.media",
+            "discord-attachments-uploads-prd.storage.googleapis.com",
+        ] {
+            assert!(discord.lines().any(|l| l.trim() == domain), "Missing {} in list-discord.txt", domain);
+        }
+
+        let exclude = std::fs::read_to_string(tmp.join("lists").join("list-exclude.txt")).unwrap();
+        assert!(!exclude.contains("discord.com"), "discord.com must never be excluded");
+        assert!(exclude.contains("accounts.google.com"), "Google OAuth must remain excluded");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

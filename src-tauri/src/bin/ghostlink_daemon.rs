@@ -394,11 +394,11 @@ async fn main() -> Result<()> {
                     }
                 }
 
-                // Network Transition Check - only run periodically (every 30s / 6 iterations)
-                // and only while the engine is actively running, off the tokio worker thread.
+                // Network Transition Check - runs every 30s (6 iterations), off-thread.
+                // Also handles fast-SSD boots where Wi-Fi comes up after daemon start ([] -> ["Wi-Fi"]).
                 if iteration % 6 == 0 {
                     let current_adapters = ghostlink_engine::SystemProxyManager::detect_active_windows_adapters();
-                    if !last_adapters.is_empty() && !current_adapters.is_empty() && last_adapters != current_adapters {
+                    if !current_adapters.is_empty() && last_adapters != current_adapters {
                         let engine_running = state_for_watchdog.lock().await.engine.is_running();
                         if engine_running {
                             ghostlink_engine::log_info!(

@@ -218,17 +218,24 @@ mod windows_tray {
         *GLOBAL_CLIENT.lock().unwrap() = Some(client.clone());
         *GLOBAL_HANDLE.lock().unwrap() = Some(rt.handle().clone());
 
-        // Spawn a single background poll task (ZERO thread allocation per tick)
+        // Spawn a single background poll task (ZERO thread allocation per tick).
+        // Performs an immediate initial status fetch so the tray reflects ACTIVE
+        // right after login instead of waiting 3 seconds.
         let state_poller = state.clone();
         let client_poller = client.clone();
         rt.spawn(async move {
             let mut tick: u64 = 0;
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_millis(3000)).await;
+                if tick > 0 {
+                    tokio::time::sleep(tokio::time::Duration::from_millis(3000)).await;
+                }
                 if !IS_RUNNING.load(Ordering::SeqCst) {
                     break;
                 }
                 if SHUTTING_DOWN.load(Ordering::SeqCst) {
+                    if tick == 0 {
+                        tick = 1;
+                    }
                     continue;
                 }
                 tick += 1;
@@ -780,8 +787,21 @@ mod windows_tray {
 
                     if let Some(strat) = target_strat {
                         let _ = ghostlink_engine::StrategyConfigManager::save_selected_strategy(&strat.id);
-                        let _ = client.start(&strat.id, None, true).await;
-                        notify("GhostLink", &format!("Strategy switched to: {}", strat.name));
+                        match client.start(&strat.id, None, true).await {
+                            Ok(_) => {
+                                {
+                                    let mut st = state_arc.lock().unwrap();
+                                    st.is_gl_running = true;
+                                    st.faulted_reason = None;
+                                    st.active_strategy_id = strat.id.clone();
+                                    st.active_strategy_name = strat.name.clone();
+                                }
+                                notify("GhostLink", &format!("Strateji aktif edildi: {}", strat.name));
+                            }
+                            Err(e) => {
+                                notify("GhostLink Hata", &format!("Strateji başlatılamadı: {}", e));
+                            }
+                        }
                     }
                 });
             }

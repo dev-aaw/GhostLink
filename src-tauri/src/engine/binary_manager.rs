@@ -66,7 +66,8 @@ impl BinaryManager {
         {
             let divert_dll = self.bin_dir.join("WinDivert.dll");
             let divert_sys = self.bin_dir.join("WinDivert64.sys");
-            if !divert_dll.exists() || !divert_sys.exists() {
+            let cygwin_dll = self.bin_dir.join("cygwin1.dll");
+            if !divert_dll.exists() || !divert_sys.exists() || !cygwin_dll.exists() {
                 return false;
             }
         }
