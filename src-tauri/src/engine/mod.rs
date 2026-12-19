@@ -201,9 +201,18 @@ impl UnblockEngine {
 
         // stop() below tears down the WinDivert driver as part of shutdown; track
         // whether it ran so the Windows pre-flight doesn't repeat that teardown.
+        // On Windows, preserve clean DNS across strategy switches so we don't bounce
+        // to ISP DHCP and back (causing a 1-2s DNS stall on every strategy switch).
         let stopped_first = self.is_running() || self.active_process.is_some();
         if stopped_first {
-            self.stop().await?;
+            #[cfg(target_os = "windows")]
+            {
+                self.stop_windows_for_restart().await?;
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                self.stop().await?;
+            }
         }
 
         self.prepare().await?;
@@ -403,12 +412,7 @@ impl UnblockEngine {
 
         #[cfg(target_os = "windows")]
         {
-            if let Some(pid) = active_pid {
-                // Scoped termination: kill only our specific child process PID
-                let _ = silent_command("taskkill.exe")
-                    .args(["/F", "/PID", &pid.to_string()])
-                    .status();
-            } else {
+            if active_pid.is_none() {
                 // Fallback only if no active process handle was tracked
                 let _ = silent_command("taskkill.exe")
                     .args(["/F", "/IM", "winws.exe"])
@@ -416,11 +420,40 @@ impl UnblockEngine {
             }
 
             // winws is dead but its WinDivert driver stays resident; unload it
-            // here (once, off-thread) so the next start is clean. This is the
-            // single teardown point for the stop transition.
-            if active_pid.is_some() {
+            // here (once, off-thread) only if it is actually still loaded.
+            if active_pid.is_some() && process::windivert_is_resident() {
                 let _ = reset_windivert_driver(Duration::from_secs(5)).await;
             }
+        }
+
+        self.state = EngineState::Stopped;
+        Ok(())
+    }
+
+    /// Windows-only fast teardown used when switching strategies inside `start()`.
+    /// Stops `winws.exe` and unloads WinDivert without resetting DNS to ISP DHCP
+    /// (since `start()` is about to keep clean DNS + DoH active).
+    #[cfg(target_os = "windows")]
+    async fn stop_windows_for_restart(&mut self) -> Result<()> {
+        self.watchdog_running.store(false, std::sync::atomic::Ordering::SeqCst);
+
+        let active_pid = if let Some(mut proc) = self.active_process.take() {
+            let pid = proc.id();
+            println!("🔄 Switching strategy — stopping previous engine process (PID: {})...", pid);
+            let _ = proc.kill();
+            Some(pid)
+        } else {
+            None
+        };
+
+        if active_pid.is_none() {
+            let _ = silent_command("taskkill.exe")
+                .args(["/F", "/IM", "winws.exe"])
+                .status();
+        }
+
+        if process::windivert_is_resident() {
+            let _ = reset_windivert_driver(Duration::from_secs(5)).await;
         }
 
         self.state = EngineState::Stopped;
@@ -538,6 +571,8 @@ impl UnblockEngine {
         let strategies = self.list_strategies();
         let total = strategies.len();
         let mut best: Option<(Strategy, ProbeSummary)> = None;
+        #[cfg(target_os = "windows")]
+        let mut best_core: Option<(Strategy, usize, u64)> = None;
 
         for (idx, strat) in strategies.iter().enumerate() {
             progress_cb(idx + 1, total, strat, None);
@@ -556,6 +591,35 @@ impl UnblockEngine {
                         if is_better {
                             best = Some((strat.clone(), summary));
                         }
+                    } else {
+                        // On Windows, if a non-critical third-party site (e.g. WikiLeaks) has a
+                        // transient outage, still record the fastest strategy where core Discord
+                        // (API + CDN + Updater) and YouTube probes succeeded.
+                        #[cfg(target_os = "windows")]
+                        {
+                            let core_ok = ["discord-api", "discord-cdn", "youtube-video"]
+                                .iter()
+                                .all(|id| summary.results.iter().any(|r| r.rule_id == *id && r.success));
+                            if core_ok {
+                                let pass_count = summary.results.iter().filter(|r| r.success).count();
+                                let pass_latency: u64 = summary
+                                    .results
+                                    .iter()
+                                    .filter(|r| r.success)
+                                    .map(|r| r.latency_ms)
+                                    .sum();
+                                let better_core = match &best_core {
+                                    None => true,
+                                    Some((_, prev_passes, prev_lat)) => {
+                                        pass_count > *prev_passes
+                                            || (pass_count == *prev_passes && pass_latency < *prev_lat)
+                                    }
+                                };
+                                if better_core {
+                                    best_core = Some((strat.clone(), pass_count, pass_latency));
+                                }
+                            }
+                        }
                     }
                 }
                 Err(e) => {
@@ -572,6 +636,17 @@ impl UnblockEngine {
         }
 
         // Note: watchdog will be re-armed when the caller invokes start() with the winning strategy
-        Ok(best.map(|(s, _)| s))
+        if let Some((s, _)) = best {
+            return Ok(Some(s));
+        }
+        #[cfg(target_os = "windows")]
+        if let Some((s, passes, lat)) = best_core {
+            println!(
+                "ℹ️ [AutoTune] Selected best core-passing strategy [{}] ({} probes passed, {}ms).",
+                s.name, passes, lat
+            );
+            return Ok(Some(s));
+        }
+        Ok(None)
     }
 }

@@ -260,7 +260,7 @@ impl StrategyManager {
         let stun = q("stun.bin");
 
         let wf_full = vec![
-            "--wf-tcp=80,443".to_string(),
+            "--wf-tcp=80,443,2053,2083,2087,2096,8443".to_string(),
             "--wf-udp=443,19294-19344,50000-65535".to_string(),
         ];
 
@@ -321,9 +321,9 @@ impl StrategyManager {
             args.extend(r4_google);
             args.push("--new".to_string());
 
-            // Rule 5: Discord Web / App / CDN TCP 80,443
+            // Rule 5: Discord Web / App / Gateway / CDN / Alt-HTTPS TCP
             args.extend([
-                "--filter-tcp=80,443".to_string(),
+                "--filter-tcp=80,443,2053,2083,2087,2096,8443".to_string(),
                 format!("--hostlist={}", l("list-discord.txt")),
                 format!("--hostlist-exclude={}", l("list-exclude.txt")),
             ]);
@@ -367,65 +367,150 @@ impl StrategyManager {
             args
         };
 
+        let general_hostfakesplit = || -> Vec<String> {
+            vec![
+                "--dpi-desync=hostfakesplit".into(),
+                "--dpi-desync-repeats=4".into(),
+                "--dpi-desync-fooling=ts,md5sig".into(),
+                "--dpi-desync-hostfakesplit-mod=host=www.google.com".into(),
+            ]
+        };
+        let ipset_multisplit = || -> Vec<String> {
+            vec![
+                "--dpi-desync=multisplit".into(),
+                "--dpi-desync-split-seqovl=568".into(),
+                "--dpi-desync-split-pos=1".into(),
+                format!("--dpi-desync-split-seqovl-pattern={}", tls_4),
+                "--dpi-desync-cutoff=n2".into(),
+            ]
+        };
+
+        let superonline_rule = || -> Vec<String> {
+            vec![
+                "--dpi-desync=fake,multisplit".into(),
+                "--dpi-desync-split-pos=1,sniext+1".into(),
+                "--dpi-desync-split-seqovl=1".into(),
+                "--dpi-desync-fooling=datanoack,md5sig".into(),
+                "--dpi-desync-repeats=6".into(),
+                format!("--dpi-desync-fake-tls={}", tls_g),
+                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+            ]
+        };
+        let superonline_ttl_rule = || -> Vec<String> {
+            vec![
+                "--dpi-desync=fake,fakedsplit".into(),
+                "--dpi-desync-split-pos=1,midsld".into(),
+                "--dpi-desync-autottl=2".into(),
+                "--dpi-desync-repeats=6".into(),
+                format!("--dpi-desync-fake-tls={}", tls_g),
+                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+            ]
+        };
+        let turktelekom_rule = || -> Vec<String> {
+            vec![
+                "--dpi-desync=fake,multisplit".into(),
+                "--dpi-desync-split-pos=1,midsld".into(),
+                "--dpi-desync-fooling=badseq,md5sig".into(),
+                "--dpi-desync-repeats=4".into(),
+                format!("--dpi-desync-fake-tls={}", tls_g),
+                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+            ]
+        };
+        let kablonet_vodafone_rule = || -> Vec<String> {
+            vec![
+                "--dpi-desync=fake,multidisorder".into(),
+                "--dpi-desync-split-pos=1,midsld".into(),
+                "--dpi-desync-fooling=badseq".into(),
+                "--dpi-desync-badseq-increment=2".into(),
+                "--dpi-desync-repeats=4".into(),
+                format!("--dpi-desync-fake-tls={}", tls_g),
+                "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(),
+            ]
+        };
+
         vec![
             Strategy {
                 id: "win-general".to_string(),
-                name: "Windows General (Flowseal Multi-Rule - Recommended)".to_string(),
-                description: "Official multi-tier desync (Google/YouTube Multi-Split + Discord Multi-Split + General Hostfakesplit ozon.ru).".to_string(),
+                name: "Windows General (TurkNet / Flowseal Multi-Rule - Recommended)".to_string(),
+                description: "Low-latency multi-split desync (Google/YouTube + Discord TCP/QUIC + General Hostfakesplit). Ideal for TurkNet and light DPI.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=1,sniext+1".into(), "--dpi-desync-split-seqovl=681".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=ts".into()],
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=1,sniext+1".into(), "--dpi-desync-split-seqovl=681".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=ts".into()],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    general_hostfakesplit(),
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-superonline".to_string(),
-                name: "Windows Superonline (Datanoack + Split2)".to_string(),
-                description: "Optimized for Turkcell Superonline DPI with datanoack fooling and fake packet injection.".to_string(),
+                name: "Windows Superonline (Datanoack + MD5Sig + Multi-Split)".to_string(),
+                description: "Optimized for Turkcell Superonline DPI using datanoack + md5sig fooling, SNI-boundary multisplit, and randomized fake ClientHello.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
-                    vec!["--dpi-desync=fake,split2".into(), "--dpi-desync-split-seqovl=1".into(), "--dpi-desync-fooling=datanoack".into(), "--dpi-desync-repeats=6".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=fake,split2".into(), "--dpi-desync-split-seqovl=1".into(), "--dpi-desync-fooling=datanoack".into(), "--dpi-desync-repeats=6".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    superonline_rule(),
+                    superonline_rule(),
+                    superonline_rule(),
+                    ipset_multisplit(),
+                ),
+            },
+            Strategy {
+                id: "win-superonline-ttl".to_string(),
+                name: "Windows Superonline / Strict ISP (AutoTTL + FakedSplit)".to_string(),
+                description: "Uses dynamic hop-aware AutoTTL=2 so fake packets expire right after the ISP DPI box before reaching Discord/YouTube servers (zero retransmit lag).".to_string(),
+                platform: Platform::Windows,
+                args: build_windows_flowseal_rules(
+                    superonline_ttl_rule(),
+                    superonline_ttl_rule(),
+                    superonline_ttl_rule(),
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-turktelekom".to_string(),
-                name: "Windows Turk Telekom (Badseq + Midsld)".to_string(),
-                description: "Optimized for Turk Telekom & Kablonet with badseq sequence fooling and mid-domain splitting.".to_string(),
+                name: "Windows Turk Telekom (Badseq + Midsld Multi-Split)".to_string(),
+                description: "Optimized for Turk Telekom Sandvine/Procera DPI with badseq+md5sig fooling and mid-domain splitting.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
-                    vec!["--dpi-desync=fake,multisplit".into(), "--dpi-desync-split-pos=1,midsld".into(), "--dpi-desync-fooling=badseq,md5sig".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=fake,multisplit".into(), "--dpi-desync-split-pos=1,midsld".into(), "--dpi-desync-fooling=badseq,md5sig".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    turktelekom_rule(),
+                    turktelekom_rule(),
+                    turktelekom_rule(),
+                    ipset_multisplit(),
+                ),
+            },
+            Strategy {
+                id: "win-kablonet-vodafone".to_string(),
+                name: "Windows Kablonet / Vodafone (Multi-Disorder + Badseq)".to_string(),
+                description: "Sends out-of-order TLS ClientHello segments (multidisorder) with badseq to defeat stateful reassembling DPI on Kablonet, Vodafone, and strict TT nodes.".to_string(),
+                platform: Platform::Windows,
+                args: build_windows_flowseal_rules(
+                    kablonet_vodafone_rule(),
+                    kablonet_vodafone_rule(),
+                    kablonet_vodafone_rule(),
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-alt".to_string(),
-                name: "Windows ALT (Hostfakesplit ozon.ru)".to_string(),
-                description: "Hostfakesplit desync with ozon.ru host modifier and timestamp + md5sig fooling.".to_string(),
+                name: "Windows ALT (Fake + Hostfakesplit)".to_string(),
+                description: "Fake TLS injection with timestamp fooling + Google SNI hostfakesplit.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
                     vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=6".into(), "--dpi-desync-fooling=ts".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
                     vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=6".into(), "--dpi-desync-fooling=ts".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    general_hostfakesplit(),
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-alt9".to_string(),
                 name: "Windows ALT9 (Badsum Multi-Split)".to_string(),
-                description: "Multi-split desynchronization with Badsum TCP checksum fooling.".to_string(),
+                description: "Multi-split desynchronization with Badsum TCP checksum fooling (works when ISP strips TCP timestamps/MD5).".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=1,sniext+1".into(), "--dpi-desync-split-seqovl=681".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=badsum".into()],
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=1,sniext+1".into(), "--dpi-desync-split-seqovl=681".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=badsum".into()],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=1,sniext+1".into(), "--dpi-desync-fooling=badsum".into()],
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
@@ -436,32 +521,32 @@ impl StrategyManager {
                 args: build_windows_flowseal_rules(
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=2,sniext+1".into(), "--dpi-desync-split-seqovl=679".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=ts".into()],
                     vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-pos=2,sniext+1".into(), "--dpi-desync-split-seqovl=679".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_g), "--dpi-desync-fooling=ts".into()],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    general_hostfakesplit(),
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-alt3".to_string(),
-                name: "Windows ALT3 (Fake + Hostfakesplit)".to_string(),
+                name: "Windows ALT3 (Fake + Hostfakesplit AltOrder)".to_string(),
                 description: "Fake TLS ClientHello + hostfakesplit with altorder modifier for resistant ISP nodes.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
                     vec!["--dpi-desync=fake,hostfakesplit".into(), "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(), "--dpi-desync-hostfakesplit-mod=host=www.google.com,altorder=1".into(), "--dpi-desync-fooling=ts".into()],
                     vec!["--dpi-desync=fake,hostfakesplit".into(), "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(), "--dpi-desync-hostfakesplit-mod=host=www.google.com,altorder=1".into(), "--dpi-desync-fooling=ts".into()],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    vec!["--dpi-desync=fake,hostfakesplit".into(), "--dpi-desync-fake-tls-mod=rnd,dupsid,sni=www.google.com".into(), "--dpi-desync-hostfakesplit-mod=host=www.google.com,altorder=1".into(), "--dpi-desync-fooling=ts".into()],
+                    ipset_multisplit(),
                 ),
             },
             Strategy {
                 id: "win-simple-fake".to_string(),
-                name: "Windows Simple Fake (Fast Injection)".to_string(),
-                description: "Lightweight fake TLS ClientHello injection with timestamp fooling.".to_string(),
+                name: "Windows Simple Fake (AutoTTL Fast Injection)".to_string(),
+                description: "Lightweight fake TLS ClientHello injection with dynamic AutoTTL=2 fooling.".to_string(),
                 platform: Platform::Windows,
                 args: build_windows_flowseal_rules(
-                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=6".into(), "--dpi-desync-fooling=ts".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=6".into(), "--dpi-desync-fooling=ts".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
-                    vec!["--dpi-desync=hostfakesplit".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-fooling=ts,md5sig".into(), "--dpi-desync-hostfakesplit-mod=host=ozon.ru".into()],
-                    vec!["--dpi-desync=multisplit".into(), "--dpi-desync-split-seqovl=568".into(), "--dpi-desync-split-pos=1".into(), format!("--dpi-desync-split-seqovl-pattern={}", tls_4), "--dpi-desync-cutoff=n2".into()],
+                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
+                    vec!["--dpi-desync=fake".into(), "--dpi-desync-repeats=4".into(), "--dpi-desync-autottl=2".into(), format!("--dpi-desync-fake-tls={}", tls_g)],
+                    general_hostfakesplit(),
+                    ipset_multisplit(),
                 ),
             },
         ]
@@ -554,10 +639,21 @@ mod windows_tests {
     use super::*;
 
     #[test]
-    fn windows_strategies_include_discord_quic_and_voice_repeats() {
+    fn windows_strategies_cover_all_turkish_isps_and_discord_rules() {
         let mgr = StrategyManager::new(Path::new(r"C:\ProgramData\GhostLink"));
         let strategies = mgr.list_strategies(Path::new(r"C:\ProgramData\GhostLink\bin\win32"), 1080);
-        assert!(!strategies.is_empty());
+        assert!(strategies.len() >= 10, "Expected at least 10 Windows ISP strategies");
+
+        let ids: Vec<&str> = strategies.iter().map(|s| s.id.as_str()).collect();
+        for required in [
+            "win-general",
+            "win-superonline",
+            "win-superonline-ttl",
+            "win-turktelekom",
+            "win-kablonet-vodafone",
+        ] {
+            assert!(ids.contains(&required), "Missing required ISP strategy: {}", required);
+        }
 
         for strat in &strategies {
             let joined = strat.args.join(" ");
@@ -567,8 +663,18 @@ mod windows_tests {
                 strat.id
             );
             assert!(
+                joined.contains("--wf-tcp=80,443,2053,2083,2087,2096,8443"),
+                "Strategy {} missing Discord Cloudflare alt-HTTPS ports",
+                strat.id
+            );
+            assert!(
                 joined.contains("--filter-l7=discord,stun --dpi-desync=fake") && joined.contains("--dpi-desync-repeats=6"),
                 "Strategy {} missing boosted Discord Voice UDP repeats=6",
+                strat.id
+            );
+            assert!(
+                !joined.contains("ozon.ru"),
+                "Strategy {} still references legacy ozon.ru modifier",
                 strat.id
             );
         }
@@ -583,6 +689,7 @@ mod windows_tests {
         }
         let _autostart = crate::engine::AutoStartManager::is_enabled();
         let _wg = crate::engine::WireGuardManager::status("wg0-pc");
+        let _wd = crate::engine::process::windivert_is_resident();
     }
 }
 

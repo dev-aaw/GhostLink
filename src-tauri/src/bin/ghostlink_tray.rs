@@ -14,6 +14,7 @@ mod windows_tray {
     use windows_sys::Win32::Foundation::*;
     use windows_sys::Win32::Graphics::Gdi::*;
     use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::Shell::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
@@ -35,6 +36,7 @@ mod windows_tray {
 
     struct TrayState {
         is_gl_running: bool,
+        faulted_reason: Option<String>,
         active_strategy_id: String,
         active_strategy_name: String,
         wireguard_tunnel_name: String,
@@ -164,6 +166,17 @@ mod windows_tray {
     }
 
     pub fn run_tray() -> Result<()> {
+        // Enforce single instance so duplicate tray icons & pollers cannot spawn.
+        let _single_instance_mutex = unsafe {
+            let mutex_name = to_wide_null("Local\\GhostLinkTraySingleInstance");
+            let handle = CreateMutexW(std::ptr::null(), 0, mutex_name.as_ptr());
+            if !handle.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+                CloseHandle(handle);
+                return Ok(());
+            }
+            handle
+        };
+
         ghostlink_engine::init_logger("tray");
         println!("===============================================================");
         println!(" 👻 GhostLink System Tray (Production 24/7 Engine Active)");
@@ -192,6 +205,7 @@ mod windows_tray {
 
         let state = Arc::new(Mutex::new(TrayState {
             is_gl_running: false,
+            faulted_reason: None,
             active_strategy_id: default_strat_id,
             active_strategy_name: default_strat_name,
             wireguard_tunnel_name: detected_wg,
@@ -210,7 +224,7 @@ mod windows_tray {
         rt.spawn(async move {
             let mut tick: u64 = 0;
             loop {
-                tokio::time::sleep(tokio::time::Duration::from_millis(2000)).await;
+                tokio::time::sleep(tokio::time::Duration::from_millis(3000)).await;
                 if !IS_RUNNING.load(Ordering::SeqCst) {
                     break;
                 }
@@ -219,12 +233,12 @@ mod windows_tray {
                 }
                 tick += 1;
 
-                // Every tick (2s): daemon status over IPC — no child process.
-                let is_alive = client_poller.is_daemon_alive().await;
-                if is_alive {
-                    if let Ok(status) = client_poller.get_status().await {
+                // Single GetStatus IPC roundtrip (proves daemon liveness + fetches state).
+                match client_poller.get_status().await {
+                    Ok(status) => {
                         let mut st = state_poller.lock().unwrap();
                         st.is_gl_running = status.is_running;
+                        st.faulted_reason = status.faulted_reason;
                         if let Some(n) = status.active_strategy_name {
                             st.active_strategy_name = n;
                         }
@@ -232,14 +246,16 @@ mod windows_tray {
                             st.active_strategy_id = id;
                         }
                     }
-                } else {
-                    let mut st = state_poller.lock().unwrap();
-                    st.is_gl_running = false;
+                    Err(_) => {
+                        let mut st = state_poller.lock().unwrap();
+                        st.is_gl_running = false;
+                        st.faulted_reason = None;
+                    }
                 }
 
-                // Every ~10s only: WireGuard + autostart state (native Win32 APIs,
+                // Every ~12s: WireGuard + autostart state (native Win32 APIs,
                 // zero child process spawn).
-                if tick % 5 == 1 && !SHUTTING_DOWN.load(Ordering::SeqCst) {
+                if tick % 4 == 1 && !SHUTTING_DOWN.load(Ordering::SeqCst) {
                     let wg_name = {
                         let st = state_poller.lock().unwrap();
                         st.wireguard_tunnel_name.clone()
@@ -332,6 +348,11 @@ mod windows_tray {
         // Bounded Tokio shutdown so the tray exits promptly on logoff/shutdown.
         IS_RUNNING.store(false, Ordering::SeqCst);
         rt.shutdown_timeout(std::time::Duration::from_millis(400));
+        unsafe {
+            if !_single_instance_mutex.is_null() {
+                CloseHandle(_single_instance_mutex);
+            }
+        }
 
         Ok(())
     }
@@ -342,14 +363,27 @@ mod windows_tray {
             None => return,
         };
 
-        let (is_running, strat_name, is_wg) = {
+        let (is_running, is_faulted, strat_name, is_wg) = {
             let st = state_arc.lock().unwrap();
-            (st.is_gl_running, st.active_strategy_name.clone(), st.wireguard_connected)
+            (
+                st.is_gl_running,
+                st.faulted_reason.is_some(),
+                st.active_strategy_name.clone(),
+                st.wireguard_connected,
+            )
+        };
+
+        let status_str = if is_faulted {
+            "FAULTED (Yeniden Başlat)"
+        } else if is_running {
+            "ACTIVE 🟢"
+        } else {
+            "IDLE ⚪"
         };
 
         let tip_text = format!(
             "GhostLink: {}\nStrategy: {}\nWireGuard: {}",
-            if is_running { "ACTIVE 🟢" } else { "IDLE ⚪" },
+            status_str,
             strat_name,
             if is_wg { "CONNECTED 🔵" } else { "OFF" }
         );
@@ -388,10 +422,12 @@ mod windows_tray {
         }
 
         // 1. GhostLink Engine Status Toggle
-        let status_label = if st.is_gl_running {
-            format!("🟢  GhostLink: AKTİF (Kapatmak için tıkla)")
+        let status_label = if st.faulted_reason.is_some() {
+            "🔴  GhostLink: Sürücü Kilitli (Yeniden Başlatma Gerekli)".to_string()
+        } else if st.is_gl_running {
+            "🟢  GhostLink: AKTİF (Kapatmak için tıkla)".to_string()
         } else {
-            format!("⚪  GhostLink: KAPALI (Başlatmak için tıkla)")
+            "⚪  GhostLink: KAPALI (Başlatmak için tıkla)".to_string()
         };
         let mut status_flags = MF_STRING;
         if st.is_gl_running {
@@ -639,19 +675,31 @@ mod windows_tray {
             }
             ID_AUTOTUNE => {
                 handle.spawn(async move {
-                    notify("GhostLink Auto-Tune", "ISS için tüm stratejiler test ediliyor...");
-                    let mut engine = UnblockEngine::new(EngineConfig::default());
-                    match engine.auto_tune(|_, _, _, _| {}).await {
-                        Ok(Some(best)) => {
+                    notify(
+                        "GhostLink Auto-Tune",
+                        "İSS için tüm stratejiler (TurkNet / Superonline / TT / Kablonet / Vodafone) test ediliyor...",
+                    );
+                    // Delegate to the privileged SYSTEM daemon so WinDivert & winws run with
+                    // proper privileges and without conflicting against the active daemon instance.
+                    match client.auto_tune().await {
+                        Ok((Some(best), maybe_ms)) => {
+                            {
+                                let mut st = state_arc.lock().unwrap();
+                                st.is_gl_running = true;
+                                st.active_strategy_id = best.id.clone();
+                                st.active_strategy_name = best.name.clone();
+                            }
+                            let lat_suffix = match maybe_ms {
+                                Some(ms) => format!(" (ort. {}ms)", ms),
+                                None => String::new(),
+                            };
                             notify(
                                 "GhostLink Auto-Tune Tamamlandı",
-                                &format!("🏆 En İyi Strateji: {}\nOtomatik olarak aktif ediliyor...", best.name),
+                                &format!("🏆 En Hızlı Strateji: {}{}\nOtomatik olarak aktif edildi.", best.name, lat_suffix),
                             );
-                            let _ = ghostlink_engine::StrategyConfigManager::save_selected_strategy(&best.id);
-                            let _ = client.start(&best.id, None, true).await;
                         }
-                        Ok(None) => {
-                            notify("GhostLink Auto-Tune", "Adaylar arasında çalışan strateji bulunamadı.");
+                        Ok((None, _)) => {
+                            notify("GhostLink Auto-Tune", "Çalışan strateji bulunamadı; önceki strateji korundu.");
                         }
                         Err(e) => {
                             notify("GhostLink Auto-Tune", &format!("Auto-tune hatası: {}", e));
@@ -661,23 +709,37 @@ mod windows_tray {
             }
             ID_TEST_CONNECTION => {
                 handle.spawn(async move {
-                    notify("GhostLink", "Servis bağlantı noktaları test ediliyor (Discord, WikiLeaks, YouTube, Instagram, X)...");
+                    notify("GhostLink", "Bağlantı test ediliyor (Discord API/CDN/Updater, YouTube, Instagram, X)...");
                     let runner = ProbeRunner::new();
                     let summary = runner.run_suite("probe", None).await;
+                    let passed = summary.results.iter().filter(|r| r.success).count();
+                    let total = summary.results.len();
+                    let avg = if passed > 0 {
+                        summary.results.iter().filter(|r| r.success).map(|r| r.latency_ms).sum::<u64>() / passed as u64
+                    } else {
+                        0
+                    };
                     if summary.success {
-                        let avg = if !summary.results.is_empty() {
-                            summary.total_latency_ms / summary.results.len() as u64
-                        } else {
-                            summary.total_latency_ms
-                        };
                         notify(
                             "GhostLink Bağlantı Testi",
-                            &format!("✅ TÜM SERVİSLER AKTİF!\nOrtalama Gecikme: {}ms (Toplam: {}ms)", avg, summary.total_latency_ms),
+                            &format!("✅ TÜM SERVİSLER AKTİF ({}/{})\nOrtalama Gecikme: {}ms", passed, total, avg),
                         );
                     } else {
+                        let failed_labels: Vec<&str> = summary
+                            .results
+                            .iter()
+                            .filter(|r| !r.success)
+                            .map(|r| r.label.as_str())
+                            .collect();
                         notify(
                             "GhostLink Bağlantı Testi",
-                            "⚠️ Bazı servisler yanıt vermedi.",
+                            &format!(
+                                "⚠️ {}/{} aktif (ort. {}ms)\nYanıt vermeyen: {}",
+                                passed,
+                                total,
+                                avg,
+                                failed_labels.join(", ")
+                            ),
                         );
                     }
                 });

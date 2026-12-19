@@ -18,7 +18,8 @@ impl Default for ProbeRunner {
 
 impl ProbeRunner {
     pub fn new() -> Self {
-        let rules = vec![
+        #[allow(unused_mut)]
+        let mut rules = vec![
             // 1. YouTube Video / CDN Screening Probe
             ProbeRule {
                 id: "youtube-video".to_string(),
@@ -98,14 +99,33 @@ impl ProbeRunner {
             },
         ];
 
+        // On Windows, also verify Discord's desktop updater endpoint so Auto-Tune catches
+        // Turkish ISP TCP-RST stalls that cause the "Checking for updates" loop.
+        #[cfg(target_os = "windows")]
+        rules.push(ProbeRule {
+            id: "discord-updates".to_string(),
+            label: "Discord Desktop Updater".to_string(),
+            url: "https://updates.discord.com/distributions/app/manifests/latest?channel=stable&platform=win&arch=x64".to_string(),
+            tier: ProbeTier::Full,
+            expected_statuses: vec![200],
+            required_body_pattern: None,
+            reject_body_pattern: Some(BLOCK_NOTICE_REGEX.to_string()),
+            expected_hex_prefix: None,
+        });
+
         Self { rules }
     }
 
     /// Build a reqwest Client optionally routed through the local SOCKS proxy (used for macOS tpws testing).
     pub fn build_client(&self, socks_proxy: Option<&str>, timeout: Duration) -> Result<reqwest::Client> {
+        #[cfg(target_os = "windows")]
+        let ua = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+        #[cfg(not(target_os = "windows"))]
+        let ua = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
         let mut builder = reqwest::Client::builder()
             .timeout(timeout)
-            .user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36");
+            .user_agent(ua);
 
         if let Some(proxy_url) = socks_proxy {
             let proxy = reqwest::Proxy::all(proxy_url)?;
@@ -255,13 +275,35 @@ impl ProbeRunner {
         let mut results = Vec::new();
         let mut total_latency = 0;
 
-        // 1. Run Screening probes first (fast fail)
-        for rule in self.rules.iter().filter(|r| r.tier == ProbeTier::Screen) {
-            let res = self.execute_probe(&client, rule).await;
-            total_latency += res.latency_ms;
-            let success = res.success;
-            results.push(res);
-            if !success {
+        #[cfg(target_os = "windows")]
+        {
+            // Run each tier concurrently on Windows (~3-4x faster Auto-Tune & connection tests).
+            let screen_rules: Vec<ProbeRule> = self
+                .rules
+                .iter()
+                .filter(|r| r.tier == ProbeTier::Screen)
+                .cloned()
+                .collect();
+            let mut screen_set = tokio::task::JoinSet::new();
+            for (idx, rule) in screen_rules.into_iter().enumerate() {
+                let c = client.clone();
+                let runner = Self { rules: Vec::new() };
+                screen_set.spawn(async move { (idx, runner.execute_probe(&c, &rule).await) });
+            }
+            let mut screen_indexed = Vec::new();
+            while let Some(Ok(item)) = screen_set.join_next().await {
+                screen_indexed.push(item);
+            }
+            screen_indexed.sort_by_key(|(idx, _)| *idx);
+            let mut screen_all_ok = true;
+            for (_, res) in screen_indexed {
+                total_latency += res.latency_ms;
+                if !res.success {
+                    screen_all_ok = false;
+                }
+                results.push(res);
+            }
+            if !screen_all_ok {
                 return ProbeSummary {
                     strategy_id: strategy_id.to_string(),
                     success: false,
@@ -269,29 +311,81 @@ impl ProbeRunner {
                     results,
                 };
             }
-        }
 
-        // 2. Run Full probes
-        for rule in self.rules.iter().filter(|r| r.tier == ProbeTier::Full) {
-            let res = self.execute_probe(&client, rule).await;
-            total_latency += res.latency_ms;
-            let success = res.success;
-            results.push(res);
-            if !success {
-                return ProbeSummary {
-                    strategy_id: strategy_id.to_string(),
-                    success: false,
-                    total_latency_ms: total_latency,
-                    results,
-                };
+            let full_rules: Vec<ProbeRule> = self
+                .rules
+                .iter()
+                .filter(|r| r.tier == ProbeTier::Full)
+                .cloned()
+                .collect();
+            let mut full_set = tokio::task::JoinSet::new();
+            for (idx, rule) in full_rules.into_iter().enumerate() {
+                let c = client.clone();
+                let runner = Self { rules: Vec::new() };
+                full_set.spawn(async move { (idx, runner.execute_probe(&c, &rule).await) });
             }
+            let mut full_indexed = Vec::new();
+            while let Some(Ok(item)) = full_set.join_next().await {
+                full_indexed.push(item);
+            }
+            full_indexed.sort_by_key(|(idx, _)| *idx);
+            let mut full_all_ok = true;
+            for (_, res) in full_indexed {
+                total_latency += res.latency_ms;
+                if !res.success {
+                    full_all_ok = false;
+                }
+                results.push(res);
+            }
+
+            return ProbeSummary {
+                strategy_id: strategy_id.to_string(),
+                success: full_all_ok,
+                total_latency_ms: total_latency,
+                results,
+            };
         }
 
-        ProbeSummary {
-            strategy_id: strategy_id.to_string(),
-            success: true,
-            total_latency_ms: total_latency,
-            results,
+        #[cfg(not(target_os = "windows"))]
+        {
+            // 1. Run Screening probes first (fast fail)
+            for rule in self.rules.iter().filter(|r| r.tier == ProbeTier::Screen) {
+                let res = self.execute_probe(&client, rule).await;
+                total_latency += res.latency_ms;
+                let success = res.success;
+                results.push(res);
+                if !success {
+                    return ProbeSummary {
+                        strategy_id: strategy_id.to_string(),
+                        success: false,
+                        total_latency_ms: total_latency,
+                        results,
+                    };
+                }
+            }
+
+            // 2. Run Full probes
+            for rule in self.rules.iter().filter(|r| r.tier == ProbeTier::Full) {
+                let res = self.execute_probe(&client, rule).await;
+                total_latency += res.latency_ms;
+                let success = res.success;
+                results.push(res);
+                if !success {
+                    return ProbeSummary {
+                        strategy_id: strategy_id.to_string(),
+                        success: false,
+                        total_latency_ms: total_latency,
+                        results,
+                    };
+                }
+            }
+
+            ProbeSummary {
+                strategy_id: strategy_id.to_string(),
+                success: true,
+                total_latency_ms: total_latency,
+                results,
+            }
         }
     }
 }

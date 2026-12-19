@@ -367,10 +367,13 @@ async fn main() -> Result<()> {
                     } else if !tried_fallback {
                         // One-shot: switch to an ISP-hardened fallback strategy.
                         tried_fallback = true;
-                        ghostlink_engine::log_error!("Repeated winws crashes (strike {}). One-shot fallback to [win-superonline]/[win-alt]...", strikes);
+                        ghostlink_engine::log_error!("Repeated winws crashes (strike {}). One-shot fallback to ISP-hardened strategy...", strikes);
                         let mut st = state_for_watchdog.lock().await;
                         let list = st.engine.list_strategies();
-                        if let Some(fallback) = list.into_iter().find(|s| s.id == "win-superonline" || s.id == "win-alt") {
+                        if let Some(fallback) = ["win-superonline-ttl", "win-superonline", "win-kablonet-vodafone", "win-alt"]
+                            .iter()
+                            .find_map(|id| list.iter().find(|s| s.id == *id).cloned())
+                        {
                             match st.engine.start(&fallback).await {
                                 Ok(()) => {
                                     st.active_strategy = Some(fallback.clone());
@@ -812,29 +815,90 @@ async fn process_ipc_request(request: IpcRequest, state: &Arc<Mutex<DaemonState>
         }
 
         IpcRequest::AutoTune => {
-            let mut st = state.lock().await;
-            match st.engine.auto_tune(|curr, total, strat, maybe_sum| {
-                if let Some(sum) = maybe_sum {
-                    println!("   • [{}/{}] {} -> {}", curr, total, strat.name, if sum.success { "PASS" } else { "FAIL" });
-                } else {
-                    println!("   • [{}/{}] Testing {}...", curr, total, strat.name);
-                }
-            }).await {
-                Ok(Some(strat)) => {
-                    IpcResponse::AutoTuneResult {
-                        best_strategy: Some(strat),
-                        latency_ms: None,
+            #[cfg(target_os = "windows")]
+            {
+                let mut st = state.lock().await;
+                let prev_strat = st.active_strategy.clone();
+                let mut latencies: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
+
+                match st.engine.auto_tune(|curr, total, strat, maybe_sum| {
+                    if let Some(sum) = maybe_sum {
+                        let passed = sum.results.iter().filter(|r| r.success).count();
+                        let count = sum.results.len();
+                        let avg_ms = if passed > 0 {
+                            sum.results.iter().filter(|r| r.success).map(|r| r.latency_ms).sum::<u64>() / passed as u64
+                        } else {
+                            sum.total_latency_ms
+                        };
+                        latencies.insert(strat.id.clone(), avg_ms);
+                        println!(
+                            "   • [{}/{}] {} -> {} ({}/{}, avg {}ms)",
+                            curr,
+                            total,
+                            strat.name,
+                            if sum.success { "PASS" } else { "PARTIAL/FAIL" },
+                            passed,
+                            count,
+                            avg_ms
+                        );
+                    } else {
+                        println!("   • [{}/{}] Testing {}...", curr, total, strat.name);
                     }
-                }
-                Ok(None) => {
-                    IpcResponse::AutoTuneResult {
-                        best_strategy: None,
-                        latency_ms: None,
+                }).await {
+                    Ok(Some(strat)) => {
+                        let latency_ms = latencies.get(&strat.id).copied();
+                        let _ = ghostlink_engine::StrategyConfigManager::save_selected_strategy(&strat.id);
+                        if st.engine.start(&strat).await.is_ok() {
+                            st.active_strategy = Some(strat.clone());
+                        }
+                        IpcResponse::AutoTuneResult {
+                            best_strategy: Some(strat),
+                            latency_ms,
+                        }
                     }
+                    Ok(None) => {
+                        // Restore previous strategy so user isn't left unprotected
+                        if let Some(prev) = prev_strat {
+                            if st.engine.start(&prev).await.is_ok() {
+                                st.active_strategy = Some(prev);
+                            }
+                        }
+                        IpcResponse::AutoTuneResult {
+                            best_strategy: None,
+                            latency_ms: None,
+                        }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        error: format!("AutoTune failed: {}", e),
+                    },
                 }
-                Err(e) => IpcResponse::Error {
-                    error: format!("AutoTune failed: {}", e),
-                },
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                let mut st = state.lock().await;
+                match st.engine.auto_tune(|curr, total, strat, maybe_sum| {
+                    if let Some(sum) = maybe_sum {
+                        println!("   • [{}/{}] {} -> {}", curr, total, strat.name, if sum.success { "PASS" } else { "FAIL" });
+                    } else {
+                        println!("   • [{}/{}] Testing {}...", curr, total, strat.name);
+                    }
+                }).await {
+                    Ok(Some(strat)) => {
+                        IpcResponse::AutoTuneResult {
+                            best_strategy: Some(strat),
+                            latency_ms: None,
+                        }
+                    }
+                    Ok(None) => {
+                        IpcResponse::AutoTuneResult {
+                            best_strategy: None,
+                            latency_ms: None,
+                        }
+                    }
+                    Err(e) => IpcResponse::Error {
+                        error: format!("AutoTune failed: {}", e),
+                    },
+                }
             }
         }
 

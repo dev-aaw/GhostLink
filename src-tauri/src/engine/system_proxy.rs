@@ -476,8 +476,9 @@ impl SystemProxyManager {
             let a_joined = safe_adapters.iter().map(|a| format!("'{}'", a)).collect::<Vec<_>>().join(",");
 
             // Single consolidated PowerShell invocation: enables Windows 11 DoH AutoUpgrade
-            // for Cloudflare/Google DNS, applies static IPv4 DNS to all active physical adapters,
-            // and flushes the resolver cache without spawning 5-10 separate child processes.
+            // for Cloudflare/Google DNS (IPv4 + conditional IPv6 when the adapter has a global
+            // IPv6 default route, preventing ISP IPv6 DNS leaks without causing timeouts on
+            // IPv4-only networks), applies static DNS to active physical adapters, and flushes cache.
             let mut ps_parts: Vec<String> = Vec::new();
             for server in servers {
                 if server == "1.1.1.1" || server == "1.0.0.1" || server == "8.8.8.8" || server == "8.8.4.4" {
@@ -487,10 +488,14 @@ impl SystemProxyManager {
                     ));
                 }
             }
+            if servers.iter().any(|s| s == "1.1.1.1" || s == "1.0.0.1") {
+                ps_parts.push("Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1111' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue".to_string());
+                ps_parts.push("Set-DnsClientDohServerAddress -ServerAddress '2606:4700:4700::1001' -AutoUpgrade $true -AllowFallbackToUdp $true -ErrorAction SilentlyContinue".to_string());
+            }
             if !a_joined.is_empty() {
                 ps_parts.push(format!(
-                    "@({}) | ForEach-Object {{ Set-DnsClientServerAddress -InterfaceAlias $_ -ServerAddresses @({}) -ErrorAction SilentlyContinue }}",
-                    a_joined, s_joined
+                    "@({}) | ForEach-Object {{ if (Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -InterfaceAlias $_ -ErrorAction SilentlyContinue) {{ Set-DnsClientServerAddress -InterfaceAlias $_ -ServerAddresses @({},'2606:4700:4700::1111','2606:4700:4700::1001') -ErrorAction SilentlyContinue }} else {{ Set-DnsClientServerAddress -InterfaceAlias $_ -ServerAddresses @({}) -ErrorAction SilentlyContinue }} }}",
+                    a_joined, s_joined, s_joined
                 ));
             }
             ps_parts.push("Clear-DnsClientCache -ErrorAction SilentlyContinue".to_string());

@@ -56,6 +56,7 @@ fn is_trusted_socket(path: &Path) -> bool {
 }
 
 #[cfg(not(target_os = "macos"))]
+#[allow(dead_code)]
 fn is_trusted_socket(_path: &Path) -> bool {
     true
 }
@@ -249,14 +250,23 @@ impl DaemonClient {
     }
 
     pub async fn send_request(&self, request: &IpcRequest) -> Result<IpcResponse> {
-        // Wrap entire IPC communication in a 10-second timeout to prevent
+        #[cfg(target_os = "windows")]
+        let timeout_secs = match request {
+            IpcRequest::AutoTune => 180,
+            IpcRequest::TestStrategy { .. } | IpcRequest::ProbeDirect => 30,
+            _ => 10,
+        };
+        #[cfg(not(target_os = "windows"))]
+        let timeout_secs = 10;
+
+        // Wrap entire IPC communication in a bounded timeout to prevent
         // indefinite hangs if daemon is unresponsive or deadlocked
         match tokio::time::timeout(
-            std::time::Duration::from_secs(10),
+            std::time::Duration::from_secs(timeout_secs),
             self.send_request_inner(request),
         ).await {
             Ok(result) => result,
-            Err(_) => Err(anyhow!("IPC request timed out after 10 seconds (daemon may be unresponsive)")),
+            Err(_) => Err(anyhow!("IPC request timed out after {} seconds (daemon may be unresponsive)", timeout_secs)),
         }
     }
 

@@ -53,17 +53,21 @@ $notifier.Show($notification)
             safe_title, safe_message
         );
 
-        if let Ok(mut child) = silent_command("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-        {
-            if let Some(ref mut stdin) = child.stdin {
-                let _ = stdin.write_all(ps_script.as_bytes());
+        // Run off-thread so PowerShell toast startup (~400-1000ms) never blocks
+        // Tokio worker threads or the tray UI message pump.
+        std::thread::spawn(move || {
+            if let Ok(mut child) = silent_command("powershell.exe")
+                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", "-"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+            {
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(ps_script.as_bytes());
+                }
+                let _ = child.wait();
             }
-            let _ = child.wait();
-        }
+        });
     }
 }
